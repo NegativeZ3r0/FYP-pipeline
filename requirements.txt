@@ -1,0 +1,9 @@
+# CPU-only PyTorch is installed in Dockerfile via:
+#   pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch==2.5.1+cpu
+torch>=2.3.0
+torch-geometric>=2.5.0
+google-genai>=1.10.0
+pydantic>=2.6.0
+requests>=2.31.0
+numpy>=1.26.0
+pytest>=8.0.0

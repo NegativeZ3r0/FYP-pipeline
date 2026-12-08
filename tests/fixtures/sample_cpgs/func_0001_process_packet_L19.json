@@ -1,0 +1,36 @@
+{
+  "metadata": {
+    "file_path": "src/packet_parser.c",
+    "function_name": "process_packet",
+    "full_name": "process_packet",
+    "start_line": 19,
+    "end_line": 25,
+    "total_method_nodes": 6,
+    "exported_nodes": 6,
+    "was_sliced": false,
+    "slice_mode": "auto"
+  },
+  "nodes": [
+    {"id": 200, "_label": "METHOD", "code": "int process_packet(PacketContext *ctx)", "lineNumber": 19, "typeFullName": "int", "isExternal": false, "argumentIndex": null},
+    {"id": 201, "_label": "METHOD_PARAMETER_IN", "code": "PacketContext *ctx", "lineNumber": 19, "typeFullName": "PacketContext*", "isExternal": false, "argumentIndex": 1},
+    {"id": 202, "_label": "BLOCK", "code": "{ ... }", "lineNumber": 19, "typeFullName": "ANY", "isExternal": false, "argumentIndex": null},
+    {"id": 203, "_label": "CALL", "code": "ctx->payload_len", "lineNumber": 20, "typeFullName": "size_t", "isExternal": false, "argumentIndex": null},
+    {"id": 204, "_label": "IDENTIFIER", "code": "ctx", "lineNumber": 20, "typeFullName": "PacketContext*", "isExternal": false, "argumentIndex": 1},
+    {"id": 205, "_label": "METHOD_RETURN", "code": "RET", "lineNumber": 24, "typeFullName": "int", "isExternal": false, "argumentIndex": null}
+  ],
+  "edges": [
+    {"inNode": 200, "outNode": 201, "etype": "AST", "variable": ""},
+    {"inNode": 200, "outNode": 202, "etype": "AST", "variable": ""},
+    {"inNode": 202, "outNode": 203, "etype": "AST", "variable": ""},
+    {"inNode": 203, "outNode": 204, "etype": "ARGUMENT", "variable": ""},
+    {"inNode": 201, "outNode": 204, "etype": "REACHING_DEF", "variable": "ctx"},
+    {"inNode": 204, "outNode": 203, "etype": "REACHING_DEF", "variable": "ctx"},
+    {"inNode": 203, "outNode": 205, "etype": "CFG", "variable": ""}
+  ],
+  "taint_paths": [
+    [
+      {"id": 201, "_label": "METHOD_PARAMETER_IN", "lineNumber": 19, "code": "PacketContext *ctx"},
+      {"id": 203, "_label": "CALL", "lineNumber": 20, "code": "ctx->payload_len"}
+    ]
+  ]
+}

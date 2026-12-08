@@ -1,0 +1,42 @@
+{
+  "metadata": {
+    "file_path": "src/packet_parser.c",
+    "function_name": "parse_header",
+    "full_name": "parse_header",
+    "start_line": 8,
+    "end_line": 16,
+    "total_method_nodes": 8,
+    "exported_nodes": 8,
+    "was_sliced": false,
+    "slice_mode": "auto"
+  },
+  "nodes": [
+    {"id": 100, "_label": "METHOD", "code": "int parse_header(const char *input, char *out_buf, size_t out_size)", "lineNumber": 8, "typeFullName": "int", "isExternal": false, "argumentIndex": null},
+    {"id": 101, "_label": "METHOD_PARAMETER_IN", "code": "const char *input", "lineNumber": 8, "typeFullName": "const char*", "isExternal": false, "argumentIndex": 1},
+    {"id": 102, "_label": "LOCAL", "code": "char buf[MAX_HEADER_LEN]", "lineNumber": 9, "typeFullName": "char[64]", "isExternal": false, "argumentIndex": null},
+    {"id": 103, "_label": "BLOCK", "code": "{ ... }", "lineNumber": 8, "typeFullName": "ANY", "isExternal": false, "argumentIndex": null},
+    {"id": 104, "_label": "CALL", "code": "strcpy(buf, input)", "lineNumber": 13, "typeFullName": "char*", "isExternal": true, "argumentIndex": null},
+    {"id": 105, "_label": "IDENTIFIER", "code": "buf", "lineNumber": 13, "typeFullName": "char*", "isExternal": false, "argumentIndex": 1},
+    {"id": 106, "_label": "IDENTIFIER", "code": "input", "lineNumber": 13, "typeFullName": "const char*", "isExternal": false, "argumentIndex": 2},
+    {"id": 107, "_label": "METHOD_RETURN", "code": "RET", "lineNumber": 15, "typeFullName": "int", "isExternal": false, "argumentIndex": null}
+  ],
+  "edges": [
+    {"inNode": 100, "outNode": 101, "etype": "AST", "variable": ""},
+    {"inNode": 100, "outNode": 103, "etype": "AST", "variable": ""},
+    {"inNode": 103, "outNode": 102, "etype": "AST", "variable": ""},
+    {"inNode": 103, "outNode": 104, "etype": "AST", "variable": ""},
+    {"inNode": 104, "outNode": 105, "etype": "ARGUMENT", "variable": ""},
+    {"inNode": 104, "outNode": 106, "etype": "ARGUMENT", "variable": ""},
+    {"inNode": 101, "outNode": 106, "etype": "REACHING_DEF", "variable": "input"},
+    {"inNode": 106, "outNode": 104, "etype": "REACHING_DEF", "variable": "input"},
+    {"inNode": 105, "outNode": 102, "etype": "REF", "variable": "buf"},
+    {"inNode": 104, "outNode": 107, "etype": "CFG", "variable": ""}
+  ],
+  "taint_paths": [
+    [
+      {"id": 101, "_label": "METHOD_PARAMETER_IN", "lineNumber": 8, "code": "const char *input"},
+      {"id": 106, "_label": "IDENTIFIER", "lineNumber": 13, "code": "input"},
+      {"id": 104, "_label": "CALL", "lineNumber": 13, "code": "strcpy(buf, input)"}
+    ]
+  ]
+}

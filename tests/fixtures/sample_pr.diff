@@ -1,0 +1,16 @@
+diff --git a/src/packet_parser.c b/src/packet_parser.c
+index 1111111..2222222 100644
+--- a/src/packet_parser.c
++++ b/src/packet_parser.c
+@@ -12,0 +13,2 @@ int parse_header(const char *input, char *out_buf, size_t out_size) {
++    strcpy(buf, input);
++    snprintf(out_buf, out_size, "%s", buf);
+@@ -19,1 +20,1 @@ int process_packet(PacketContext *ctx) {
+-    if (ctx == NULL) return -1;
++    size_t len = ctx->payload_len;
+diff --git a/README.md b/README.md
+index 3333333..4444444 100644
+--- a/README.md
++++ b/README.md
+@@ -1,0 +2,1 @@
++Updated docs

@@ -1,0 +1,35 @@
+services:
+  agentic-sast:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fyp-pipeline:local
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    environment:
+      REPO_PATH: /workspace
+      BASE_SHA: ${BASE_SHA:-HEAD~1}
+      HEAD_SHA: ${HEAD_SHA:-HEAD}
+      MODEL_PATH: /app/models/best_model.pt
+      GNN_THRESHOLD: ${GNN_THRESHOLD:-0.60}
+      SLICE_MODE: ${SLICE_MODE:-auto}
+      SLICE_NODE_THRESHOLD: ${SLICE_NODE_THRESHOLD:-800}
+      MAX_LLM_FINDINGS: ${MAX_LLM_FINDINGS:-15}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      GEMINI_THINKING_LEVEL: ${GEMINI_THINKING_LEVEL:-MEDIUM}
+      FAIL_ON_VULN: ${FAIL_ON_VULN:-false}
+      DRY_RUN: ${DRY_RUN:-true}
+      MOCK_LLM: ${MOCK_LLM:-false}
+    volumes:
+      # Mount any local C/C++ git repository to scan
+      - ${TARGET_REPO_PATH:-./tests/fixtures/sample_repo}:/workspace:ro
+      # Mount your trained FastVulnGNN checkpoint directory
+      - ./models:/app/models:ro
+      # Optional output directory for SARIF / JSON reports
+      - ./out:/out
+    command:
+      - "--dry-run"
+      - "--sarif-out"
+      - "/out/results.sarif"
