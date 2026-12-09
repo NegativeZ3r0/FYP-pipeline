@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import random
 import re
 import shutil
 import subprocess
+import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,8 +19,16 @@ from pydantic import BaseModel, Field
 
 from agentic_sast.config import CPP_EXTENSIONS, PipelineConfig
 from agentic_sast.gnn_model import GNNScoringResult
+from agentic_sast.joern_runner import ExportedFunctionCPG
 
 logger = logging.getLogger(__name__)
+
+# Maximum non-empty lines allowed in a GitHub single-line ```suggestion block.
+MAX_SINGLE_LINE_SUGGESTION_LINES = 8
+
+_FENCE_OPEN_RE = re.compile(r"^\s*```[A-Za-z0-9_+-]*\s*$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*```\s*$")
+_NUMBERED_LINE_RE = re.compile(r"^\s*(\d+)\s*\|\s?(.*)$")
 
 
 class VulnerabilityVerdict(BaseModel):
@@ -42,7 +52,11 @@ class VulnerabilityVerdict(BaseModel):
     )
     affected_lines: List[int] = Field(
         default_factory=list,
-        description="1-based line numbers in the target file directly involved in the vulnerability.",
+        description=(
+            "1-based line numbers in the target file directly involved in the vulnerability. "
+            "Put the primary vulnerable PR-modified line FIRST — GitHub anchors the single-line "
+            "inline suggestion strictly to the first line in this list that appears in PR Modified Lines."
+        ),
     )
     explanation: str = Field(
         ...,
@@ -50,7 +64,14 @@ class VulnerabilityVerdict(BaseModel):
     )
     suggested_patch: str = Field(
         default="",
-        description="Minimal replacement code block (without markdown fences) for the affected diff lines, or empty string if safe.",
+        description=(
+            "Minimal drop-in replacement code for ONLY the single anchored line (the first PR-modified "
+            "line in affected_lines), rendered verbatim inside a GitHub single-line ```suggestion block. "
+            "NEVER include the full function, function signature, unrelated surrounding lines, markdown "
+            "fences, or line-number prefixes. Keep it concise (typically 1 line, or a short inline guard "
+            "+ fixed statement replacing that single line). Return '' if safe or if the fix requires "
+            "non-contiguous edits across distant lines that cannot safely replace the single anchored line."
+        ),
     )
 
 
@@ -157,8 +178,210 @@ Your job:
 1. Analyze the modified C/C++ function, PR diff hunk, FastVulnGNN attention-weighted nodes, and Joern taint paths.
 2. Use `read_file_lines` and `search_symbol` to verify cross-file context (callers, struct definitions, buffer sizes, bounds checks, macros, callee contracts) BEFORE making a verdict.
 3. Suppress false positives (`is_vulnerable=false`) if callers enforce bounds/null checks or the sink is provably safe.
-4. For confirmed vulnerabilities (`is_vulnerable=true`), identify the exact CWE, cite exact line numbers and data/control-flow in `explanation`, and provide a minimal, syntactically valid replacement code block in `suggested_patch` targeting the affected lines.
+4. For confirmed vulnerabilities (`is_vulnerable=true`):
+   - Identify the exact CWE and cite all vulnerable line numbers and data/control-flow in `explanation`.
+   - Place the primary vulnerable PR-modified line FIRST in `affected_lines`.
+   - Write `suggested_patch` as a minimal, syntactically valid drop-in replacement for ONLY that single anchored line. GitHub renders `suggested_patch` inside a single-line ```suggestion block that replaces ONLY that one line.
+   - NEVER output the entire function, function signature/header, unchanged surrounding lines, diff `+`/`-` markers, line-number prefixes (e.g., `86 |`), or markdown code fences in `suggested_patch`.
+   - If the function has multiple vulnerabilities on distant lines, put the most critical PR-modified line first in `affected_lines`, make `suggested_patch` fix ONLY that single anchored line, and describe the additional fixes in `explanation`. If a safe fix cannot be expressed by replacing that single line alone, set `suggested_patch` to `""`.
 """
+
+
+def _select_anchor_line_for_verdict(fn: ExportedFunctionCPG, affected_lines: List[int]) -> int:
+    """Mirror `github_reporter._select_anchor_line` to identify the single line GitHub anchors on."""
+    mod_lines = fn.modified_lines
+    for ln in affected_lines:
+        if ln in mod_lines:
+            return ln
+    if mod_lines:
+        in_fn = sorted(ln for ln in mod_lines if fn.start_line <= ln <= fn.end_line)
+        if in_fn:
+            return in_fn[0]
+        return sorted(mod_lines)[0]
+    return affected_lines[0] if affected_lines else fn.start_line
+
+
+def _parse_numbered_source(source_code: str, start_line: int) -> Dict[int, str]:
+    """Parse numbered function source (`  86 | code`) into `{line_number: raw_code}`."""
+    if not source_code:
+        return {}
+    lines = source_code.splitlines()
+    mapping: Dict[int, str] = {}
+    numbered_hits = 0
+    for idx, line in enumerate(lines):
+        m = _NUMBERED_LINE_RE.match(line)
+        if m:
+            mapping[int(m.group(1))] = m.group(2)
+            numbered_hits += 1
+        else:
+            mapping[start_line + idx] = line
+    # If none matched numbered format, re-index cleanly from start_line
+    if numbered_hits == 0:
+        return {start_line + idx: line for idx, line in enumerate(lines)}
+    return mapping
+
+
+def _strip_fences_and_line_numbers(patch: str) -> List[str]:
+    """Remove accidental markdown code fences and `86 | ` line-number prefixes from a patch."""
+    lines = patch.strip().splitlines()
+    if lines and _FENCE_OPEN_RE.match(lines[0]):
+        lines = lines[1:]
+    if lines and _FENCE_CLOSE_RE.match(lines[-1]):
+        lines = lines[:-1]
+
+    # Strip `  86 | ` prefixes only if every non-empty line carries one (or a single line does)
+    non_empty = [ln for ln in lines if ln.strip()]
+    if non_empty and all(_NUMBERED_LINE_RE.match(ln) for ln in non_empty):
+        cleaned: List[str] = []
+        for ln in lines:
+            m = _NUMBERED_LINE_RE.match(ln)
+            cleaned.append(m.group(2) if m else ln)
+        lines = cleaned
+
+    return lines
+
+
+def _looks_like_function_header(line: str, function_name: str) -> bool:
+    """Return True if `line` appears to be the definition header of `function_name`."""
+    stripped = line.strip()
+    if not stripped or not function_name:
+        return False
+    # Exclude call statements ending with ';'
+    if stripped.endswith(";"):
+        return False
+    return bool(re.search(rf"\b{re.escape(function_name)}\s*\(", stripped))
+
+
+def _looks_like_whole_function_patch(
+    patch_lines: List[str],
+    fn: ExportedFunctionCPG,
+    anchor_line: int,
+    orig_lines_map: Dict[int, str],
+) -> bool:
+    """Detect when an LLM returned an entire function (or large unchanged slice) instead of a single-line patch."""
+    non_empty = [ln.strip() for ln in patch_lines if ln.strip()]
+    if not non_empty:
+        return False
+
+    # 1. Starts with the function's own definition signature while anchored inside the body
+    if anchor_line != fn.start_line and _looks_like_function_header(non_empty[0], fn.function_name):
+        return True
+
+    # 2. Starts with the exact first line of the function while anchored deeper in the function
+    first_orig = orig_lines_map.get(fn.start_line, "").strip()
+    if anchor_line != fn.start_line and len(first_orig) > 8 and non_empty[0] == first_orig:
+        return True
+
+    # 3. Exceeds the single-line suggestion size cap
+    if len(non_empty) > MAX_SINGLE_LINE_SUGGESTION_LINES:
+        return True
+
+    # 4. Multi-line patch that mostly repeats unchanged lines from elsewhere in the function
+    if len(non_empty) >= 5 and orig_lines_map:
+        other_orig_lines = {
+            code.strip()
+            for ln_no, code in orig_lines_map.items()
+            if ln_no != anchor_line and code.strip() not in {"", "{", "}"}
+        }
+        meaningful = [ln for ln in non_empty if ln not in {"{", "}"}]
+        if meaningful:
+            overlap = sum(1 for ln in meaningful if ln in other_orig_lines)
+            if overlap / len(meaningful) >= 0.5:
+                return True
+
+    return False
+
+
+def _extract_single_line_replacement(
+    patch_lines: List[str],
+    fn: ExportedFunctionCPG,
+    anchor_line: int,
+    orig_lines_map: Dict[int, str],
+) -> str:
+    """Attempt to recover the single-line fix for `anchor_line` from a whole-function LLM rewrite."""
+    if anchor_line not in orig_lines_map:
+        return ""
+
+    orig_nums = sorted(orig_lines_map)
+    anchor_idx = orig_nums.index(anchor_line)
+    orig_stripped = [orig_lines_map[n].strip() for n in orig_nums]
+    patch_stripped = [ln.strip() for ln in patch_lines]
+
+    opcodes = difflib.SequenceMatcher(None, orig_stripped, patch_stripped, autojunk=False).get_opcodes()
+
+    extracted_slice: Optional[List[str]] = None
+    for idx, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        # Case A: Clean 1-to-N replacement of anchor_line
+        if tag == "replace" and i1 == anchor_idx and i2 == anchor_idx + 1:
+            extracted_slice = patch_lines[j1:j2]
+            break
+
+        # Case B: Guard inserted immediately before anchor_line, followed by unchanged or replaced anchor_line
+        if tag == "insert" and i1 == anchor_idx and i2 == anchor_idx and idx + 1 < len(opcodes):
+            next_tag, ni1, ni2, nj1, nj2 = opcodes[idx + 1]
+            if next_tag == "equal" and ni1 == anchor_idx < ni2:
+                extracted_slice = patch_lines[j1:j2] + [patch_lines[nj1]]
+                break
+            if next_tag == "replace" and ni1 == anchor_idx and ni2 == anchor_idx + 1:
+                extracted_slice = patch_lines[j1:nj2]
+                break
+
+    if not extracted_slice:
+        return ""
+
+    non_empty = [ln for ln in extracted_slice if ln.strip()]
+    if not non_empty or len(non_empty) > MAX_SINGLE_LINE_SUGGESTION_LINES:
+        return ""
+
+    if anchor_line != fn.start_line and _looks_like_function_header(non_empty[0], fn.function_name):
+        return ""
+
+    return textwrap.dedent("\n".join(extracted_slice)).strip()
+
+
+def sanitize_suggested_patch(verdict: VulnerabilityVerdict, fn: ExportedFunctionCPG) -> VulnerabilityVerdict:
+    """Ensure `verdict.suggested_patch` is a clean, minimal replacement for the single anchored line."""
+    if not verdict.is_vulnerable or not (verdict.suggested_patch or "").strip():
+        clean_patch = ""
+    else:
+        anchor_line = _select_anchor_line_for_verdict(fn, verdict.affected_lines)
+        orig_lines_map = _parse_numbered_source(fn.source_code, fn.start_line)
+        patch_lines = _strip_fences_and_line_numbers(verdict.suggested_patch)
+
+        if _looks_like_whole_function_patch(patch_lines, fn, anchor_line, orig_lines_map):
+            recovered = _extract_single_line_replacement(patch_lines, fn, anchor_line, orig_lines_map)
+            if recovered:
+                logger.info(
+                    "Extracted minimal replacement for %s:%d from oversized LLM suggestion (%d -> %d line(s)).",
+                    fn.file_path,
+                    anchor_line,
+                    len(patch_lines),
+                    len(recovered.splitlines()),
+                )
+                clean_patch = recovered
+            else:
+                logger.warning(
+                    "Suppressed oversized/whole-function suggested_patch for %s:%d (%d lines) "
+                    "because it could not be safely isolated to the single anchored line.",
+                    fn.file_path,
+                    anchor_line,
+                    len(patch_lines),
+                )
+                clean_patch = ""
+        else:
+            clean_patch = textwrap.dedent("\n".join(patch_lines)).strip()
+
+        # Drop no-op suggestions identical to the existing anchored line
+        orig_anchor = orig_lines_map.get(anchor_line, "").strip()
+        if clean_patch and orig_anchor and clean_patch.strip() == orig_anchor:
+            clean_patch = ""
+
+    if clean_patch == verdict.suggested_patch:
+        return verdict
+
+    if hasattr(verdict, "model_copy"):
+        return verdict.model_copy(update={"suggested_patch": clean_patch})
+    return verdict.copy(update={"suggested_patch": clean_patch})
 
 
 def build_triage_prompt(gnn_result: GNNScoringResult) -> str:
@@ -208,6 +431,9 @@ def build_triage_prompt(gnn_result: GNNScoringResult) -> str:
 
 ### Extracted Joern Taint Paths (Modified Lines <-> Sinks)
 {taint_block}
+
+### Inline Suggestion Constraint
+GitHub renders `suggested_patch` as a single-line ```suggestion block replacing ONLY the first line in `affected_lines` that appears in `PR Modified Lines` ({mod_lines_str}). Emit ONLY the replacement code for that single line — NEVER the entire function, function signature, unrelated lines, line-number prefixes, or markdown fences.
 
 If cross-file context (callers, struct fields, buffer size constants, helper checks) could affect whether this is a true positive or false positive, call `read_file_lines` or `search_symbol` first.
 """
@@ -441,7 +667,11 @@ class GeminiTriageAgent:
                         types.Part.from_text(
                             text=(
                                 "Provide your final security verdict now as a JSON object strictly "
-                                "matching the VulnerabilityVerdict schema."
+                                "matching the VulnerabilityVerdict schema. Put the primary vulnerable "
+                                "PR-modified line first in `affected_lines`, and make `suggested_patch` "
+                                "a minimal replacement for ONLY that single line (never the whole "
+                                "function, function signature, unchanged lines, line numbers, or "
+                                "markdown fences)."
                             )
                         )
                     ],
@@ -468,6 +698,8 @@ class GeminiTriageAgent:
             else:
                 raw_json = json.loads(final_resp.text)
                 verdict = VulnerabilityVerdict(**raw_json)
+
+            verdict = sanitize_suggested_patch(verdict, gnn_result.func)
         except Exception as exc:
             if not _is_transient_gemini_error(exc):
                 raise
