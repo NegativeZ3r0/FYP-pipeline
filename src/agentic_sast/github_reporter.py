@@ -95,11 +95,23 @@ def _select_anchor_line(finding: TriagedFinding) -> int:
     return affected[0] if affected else finding.gnn_result.func.start_line
 
 
+def _select_patch_range(finding: TriagedFinding) -> tuple[int, int]:
+    """Return inclusive `(start_line, end_line)` for a finding's suggested patch."""
+    anchor = _select_anchor_line(finding)
+    v = finding.verdict
+    start_line = v.patch_start_line if getattr(v, "patch_start_line", None) is not None else anchor
+    end_line = v.patch_end_line if getattr(v, "patch_end_line", None) is not None else start_line
+    if end_line < start_line:
+        start_line, end_line = end_line, start_line
+    return start_line, end_line
+
+
 def format_inline_review_comment(finding: TriagedFinding) -> Dict[str, Any]:
-    """Build a GitHub PR review comment payload with optional ```suggestion block."""
+    """Build a GitHub PR review comment payload with single- or multi-line ```suggestion block."""
     v = finding.verdict
     fn = finding.gnn_result.func
     anchor_line = _select_anchor_line(finding)
+    start_line, end_line = _select_patch_range(finding)
     badge = CONFIDENCE_BADGE.get(v.confidence, v.confidence)
 
     parts = [
@@ -110,8 +122,10 @@ def format_inline_review_comment(finding: TriagedFinding) -> Dict[str, Any]:
         v.explanation.strip(),
     ]
 
-    patch = (v.suggested_patch or "").strip()
-    if patch and anchor_line in fn.modified_lines:
+    patch = (v.suggested_patch or "").strip("\r\n")
+    range_in_diff = bool(patch) and all(ln in fn.modified_lines for ln in range(start_line, end_line + 1))
+
+    if patch and range_in_diff:
         parts.extend(
             [
                 "",
@@ -120,11 +134,23 @@ def format_inline_review_comment(finding: TriagedFinding) -> Dict[str, Any]:
                 "```",
             ]
         )
-    elif patch:
+        payload: Dict[str, Any] = {
+            "path": fn.file_path,
+            "line": end_line,
+            "side": "RIGHT",
+            "body": "\n".join(parts),
+        }
+        if start_line < end_line:
+            payload["start_line"] = start_line
+            payload["start_side"] = "RIGHT"
+        return payload
+
+    if patch:
+        loc_label = f"lines {start_line}-{end_line}" if start_line < end_line else f"line {start_line}"
         parts.extend(
             [
                 "",
-                "**Suggested Fix:**",
+                f"**Suggested Fix ({loc_label}):**",
                 "```c",
                 patch,
                 "```",

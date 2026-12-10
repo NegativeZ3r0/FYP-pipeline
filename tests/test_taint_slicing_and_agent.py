@@ -177,5 +177,116 @@ class TestTaintSlicingAndAgent(unittest.TestCase):
             self.assertEqual(rc, 1)
 
 
+
+    def test_multiline_patch_preservation_and_indentation(self) -> None:
+        from agentic_sast.gnn_model import GNNScoringResult
+        from agentic_sast.joern_runner import ExportedFunctionCPG
+        from agentic_sast.llm_agent import VulnerabilityVerdict, sanitize_suggested_patch
+
+        fn_source = "\n".join([
+            "  20 | int resize_buf(sess_t *sess, size_t cap) {",
+            "  21 |     uint8_t *old_buf = sess->scratch_buf;",
+            "  22 |     uint8_t *new_buf = malloc(cap);",
+            "  23 |     if (new_buf == NULL) {",
+            "  24 |         free(old_buf);",
+            "  25 |         goto rollback;",
+            "  26 |     }",
+            "  27 |     if (cap > 4096) {",
+            "  28 |         free(new_buf);",
+            "  29 |         goto rollback;",
+            "  30 |     }",
+            "  31 |     sess->scratch_buf = new_buf;",
+            "  32 |     return 0;",
+            "  33 | rollback:",
+            "  34 |     free(sess->scratch_buf);",
+            "  35 |     return -1;",
+            "  36 | }",
+        ])
+        fn = ExportedFunctionCPG(
+            file_path="src/session_store.c",
+            function_name="resize_buf",
+            full_name="resize_buf",
+            start_line=20,
+            end_line=36,
+            total_method_nodes=20,
+            exported_nodes=20,
+            was_sliced=False,
+            slice_mode="auto",
+            cpg_json={"nodes": [], "edges": []},
+            source_code=fn_source,
+            modified_lines=set(range(20, 37)),
+        )
+
+        # 10-line multi-line fix replacing lines 23-30 should NOT be suppressed, and should inherit 4-space indent
+        multiline_fix = "\n".join([
+            "if (new_buf == NULL) {",
+            "    free(old_buf);",
+            "    sess->scratch_buf = NULL;",
+            "    sess->scratch_cap = 0;",
+            "    goto rollback;",
+            "}",
+            "if (cap > 4096) {",
+            "    free(new_buf);",
+            "    free(old_buf);",
+            "    sess->scratch_buf = NULL;",
+            "    goto rollback;",
+            "}",
+        ])
+        verdict = VulnerabilityVerdict(
+            is_vulnerable=True,
+            confidence="HIGH",
+            cwe_id="CWE-416",
+            title="UAF in rollback",
+            affected_lines=[24, 34],
+            patch_start_line=23,
+            patch_end_line=30,
+            explanation="Dangling pointer in rollback.",
+            suggested_patch=multiline_fix,
+        )
+        sanitized = sanitize_suggested_patch(verdict, fn)
+        self.assertTrue(sanitized.suggested_patch)
+        self.assertTrue(sanitized.suggested_patch.startswith("    if (new_buf == NULL) {"))
+        self.assertEqual(len(sanitized.suggested_patch.splitlines()), 12)
+
+        # Whole-function dump starting with signature must still be blocked/extracted
+        whole_fn_verdict = VulnerabilityVerdict(
+            is_vulnerable=True,
+            confidence="HIGH",
+            cwe_id="CWE-416",
+            title="UAF",
+            affected_lines=[24],
+            patch_start_line=24,
+            patch_end_line=24,
+            explanation="Whole function dump.",
+            suggested_patch="int resize_buf(sess_t *sess, size_t cap) {\n    return -1;\n}",
+        )
+        whole_sanitized = sanitize_suggested_patch(whole_fn_verdict, fn)
+        self.assertEqual(whole_sanitized.suggested_patch, "")
+
+        # GitHub reporter emits start_line / start_side for multi-line range inside modified_lines
+        gnn_res = GNNScoringResult(func=fn, vuln_prob=0.85, num_nodes=20, num_edges=25, was_truncated=False)
+        comment = format_inline_review_comment(
+            __import__("agentic_sast.llm_agent", fromlist=["TriagedFinding"]).TriagedFinding(
+                gnn_result=gnn_res, verdict=sanitized
+            )
+        )
+        self.assertEqual(comment["start_line"], 23)
+        self.assertEqual(comment["start_side"], "RIGHT")
+        self.assertEqual(comment["line"], 30)
+        self.assertEqual(comment["side"], "RIGHT")
+        self.assertIn("```suggestion\n    if (new_buf == NULL) {", comment["body"])
+
+        # Range spanning an unmodified line falls back to fenced C block instead of 422-prone suggestion
+        fn.modified_lines = {23, 24, 25, 29, 30}
+        fallback_comment = format_inline_review_comment(
+            __import__("agentic_sast.llm_agent", fromlist=["TriagedFinding"]).TriagedFinding(
+                gnn_result=gnn_res, verdict=sanitized
+            )
+        )
+        self.assertNotIn("start_line", fallback_comment)
+        self.assertIn("**Suggested Fix (lines 23-30):**", fallback_comment["body"])
+        self.assertNotIn("```suggestion", fallback_comment["body"])
+
+
 if __name__ == "__main__":
     unittest.main()
