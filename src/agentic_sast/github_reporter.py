@@ -301,29 +301,59 @@ class GitHubReporter:
             raise RuntimeError("PR_NUMBER is required to post PR comments.")
 
     def upsert_summary_comment(self, report: PipelineReport) -> None:
-        """Create or update the idempotent PR summary comment using `SUMMARY_MARKER`."""
+        """Regenerate the PR summary comment so the latest run always appears at the end of the discussion."""
         self._validate_github_env()
         base = f"{self.config.github_api_url}/repos/{self.config.github_repository}"
         comments_url = f"{base}/issues/{self.config.pr_number}/comments"
         body = format_pr_summary_markdown(report)
 
-        resp = self.session.get(comments_url, headers=self.headers, params={"per_page": 100}, timeout=20)
-        resp.raise_for_status()
-        existing_id: Optional[int] = None
-        for comment in resp.json():
-            if SUMMARY_MARKER in (comment.get("body") or ""):
-                existing_id = int(comment["id"])
+        existing_ids: List[int] = []
+        page = 1
+        while True:
+            resp = self.session.get(
+                comments_url,
+                headers=self.headers,
+                params={"per_page": 100, "page": page},
+                timeout=20,
+            )
+            resp.raise_for_status()
+            batch = resp.json()
+            if not batch:
+                break
+            for comment in batch:
+                if SUMMARY_MARKER in (comment.get("body") or ""):
+                    existing_ids.append(int(comment["id"]))
+            if len(batch) < 100:
+                break
+            page += 1
+
+        # Delete stale summary comment(s) so a fresh summary is posted alongside the new review.
+        # Fall back to in-place PATCH if the token cannot delete comments.
+        delete_failed_id: Optional[int] = None
+        for cid in existing_ids:
+            del_url = f"{base}/issues/comments/{cid}"
+            del_resp = self.session.delete(del_url, headers=self.headers, timeout=20)
+            if del_resp.status_code in (200, 204, 404):
+                logger.info("Deleted previous PR summary comment #%d", cid)
+            else:
+                logger.warning(
+                    "Could not delete previous PR summary comment #%d (HTTP %d); falling back to PATCH.",
+                    cid,
+                    del_resp.status_code,
+                )
+                delete_failed_id = cid
                 break
 
-        if existing_id is not None:
-            patch_url = f"{base}/issues/comments/{existing_id}"
+        if delete_failed_id is not None:
+            patch_url = f"{base}/issues/comments/{delete_failed_id}"
             r = self.session.patch(patch_url, headers=self.headers, json={"body": body}, timeout=20)
             r.raise_for_status()
-            logger.info("Updated existing PR summary comment #%d", existing_id)
-        else:
-            r = self.session.post(comments_url, headers=self.headers, json={"body": body}, timeout=20)
-            r.raise_for_status()
-            logger.info("Created new PR summary comment on PR #%d", self.config.pr_number)
+            logger.info("Updated existing PR summary comment #%d", delete_failed_id)
+            return
+
+        r = self.session.post(comments_url, headers=self.headers, json={"body": body}, timeout=20)
+        r.raise_for_status()
+        logger.info("Posted fresh PR summary comment on PR #%d", self.config.pr_number)
 
     def post_inline_review(self, report: PipelineReport) -> None:
         """Post a GitHub PR review containing inline suggestions for confirmed vulnerabilities."""
