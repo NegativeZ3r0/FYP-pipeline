@@ -155,7 +155,7 @@ class PipelineConfig:
     top_k_attention: int = field(default_factory=lambda: _env_int("TOP_K_ATTENTION", 10))
     max_llm_findings: int = field(default_factory=lambda: _env_int("MAX_LLM_FINDINGS", 15))
 
-    # Gemini 3.8 Flash settings
+    # Gemini API settings
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", ""))
     gemini_model: str = field(
         default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.8-flash")

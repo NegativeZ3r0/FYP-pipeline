@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Multi-stage CPU-only container for Agentic SAST (Joern 2.0.x + FastVulnGNN + Gemini 3.8 Flash)
+# Multi-stage CPU-only container for Agentic SAST (Joern 2.0.x + FastVulnGNN + Gemini LLM)
 
 # ---------------------------------------------------------------------------
 # Stage 1: Fetch Joern 2.0.x CLI

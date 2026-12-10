@@ -15,7 +15,7 @@ Copy your trained MegaVul checkpoint into `models/best_model.pt` (see `models/RE
 
 ### 2. Configure GitHub Secrets
 In your target GitHub repository, navigate to **Settings → Secrets and variables → Actions** and add:
-- `GEMINI_API_KEY`: Your Google AI Studio / Gemini API key (used for `gemini-3.8-flash`).
+- `GEMINI_API_KEY`: Your Google AI Studio / Gemini API key (used for `gemini llms`).
 
 `GITHUB_TOKEN` is automatically provided by GitHub Actions with the least-privilege permissions defined in `.github/workflows/agentic-sast.yml` (`contents: read`, `pull-requests: write`, `security-events: write`).
 

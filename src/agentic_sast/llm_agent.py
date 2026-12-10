@@ -1,4 +1,4 @@
-"""Agentic LLM triage and patching powered by Google Gemini 3.8 Flash."""
+"""Agentic LLM triage and patching powered by Google Gemini API."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ _NUMBERED_LINE_RE = re.compile(r"^\s*(\d+)\s*\|\s?(.*)$")
 
 
 class VulnerabilityVerdict(BaseModel):
-    """Structured triage verdict returned by Gemini 3.8 Flash."""
+    """Structured triage verdict returned by Gemini API"""
 
     is_vulnerable: bool = Field(
         ...,
@@ -98,7 +98,7 @@ class TriagedFinding:
 
 
 class RepoReadOnlyTools:
-    """Read-only repository inspection tools exposed to Gemini 3.8 Flash."""
+    """Read-only repository inspection tools exposed to Gemini API"""
 
     def __init__(self, repo_path: Path, max_lines_per_read: int = 120, max_search_hits: int = 25) -> None:
         self.repo_path = repo_path.resolve()
@@ -196,6 +196,7 @@ Your job:
    - Place the primary vulnerable PR-modified line FIRST in `affected_lines`.
    - Set `patch_start_line` and `patch_end_line` to the exact contiguous 1-based line range in `PR Modified Lines` that `suggested_patch` replaces (use `patch_start_line == patch_end_line` to replace one line with one or more lines, or `patch_start_line < patch_end_line` to replace a contiguous multi-line block).
    - Write `suggested_patch` as a clean, syntactically valid drop-in replacement for `[patch_start_line, patch_end_line]`. Multi-line fixes (bounds/overflow/NULL checks, early error returns, `snprintf`, safe cleanup) are encouraged—do NOT cram multiple statements onto one line with commas or semicolons.
+   - Do NOT rename local variables declared inside `[patch_start_line, patch_end_line]` that are still referenced after `patch_end_line` (keep existing variable names so the surrounding function still compiles).
    - NEVER output the entire function, function signature/header, unrelated surrounding lines outside `[patch_start_line, patch_end_line]`, diff `+`/`-` markers, line-number prefixes (e.g., `86 |`), or markdown code fences in `suggested_patch`.
    - If the function has additional vulnerabilities on separate, non-contiguous lines outside `[patch_start_line, patch_end_line]`, provide the exact fix for those lines in `explanation`.
 """
@@ -558,7 +559,7 @@ def _retry_with_backoff(fn: Callable[[], Any], max_retries: int = 4, base_delay:
 
 
 class GeminiTriageAgent:
-    """Agentic triage loop using `google-genai` and `gemini-3.8-flash`."""
+    """Agentic triage loop using `google-genai` and `gemini llm api`."""
 
     def __init__(self, config: PipelineConfig, client: Any = None) -> None:
         self.config = config
@@ -568,7 +569,7 @@ class GeminiTriageAgent:
         if self._client is None and not config.mock_llm:
             if not config.gemini_api_key:
                 raise RuntimeError(
-                    "GEMINI_API_KEY is required for live Gemini 3.8 Flash triage "
+                    "GEMINI_API_KEY is required for live Gemini LLM triage "
                     "(or pass `--mock-llm` for offline dry-run testing)."
                 )
             from google import genai

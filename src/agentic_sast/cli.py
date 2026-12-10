@@ -72,7 +72,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mock-llm",
         action="store_true",
-        help="Use deterministic offline mock triage instead of live Gemini 3.8 Flash API calls.",
+        help="Use deterministic offline mock triage instead of live Gemini LLM API calls.",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging.")
     return parser
@@ -183,7 +183,7 @@ def run_pipeline(config: PipelineConfig) -> tuple[PipelineReport, int]:
         len(candidates),
     )
 
-    # Stage 4: Agentic LLM Triage & Patch Suggestion (Gemini 3.8 Flash)
+    # Stage 4: Agentic LLM Triage & Patch Suggestion (Gemini 3.8 Flash, default)
     triaged: List[TriagedFinding] = []
     if candidates:
         agent = GeminiTriageAgent(config)
