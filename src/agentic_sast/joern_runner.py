@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+import posixpath
 import re
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from agentic_sast.config import PipelineConfig
-from agentic_sast.diff_parser import FileDiff
+from agentic_sast.diff_parser import FileDiff, is_git_repository
 
 logger = logging.getLogger(__name__)
 
@@ -40,32 +41,86 @@ class ExportedFunctionCPG:
     diff_snippet: str = ""
 
 
-def _discover_local_headers(repo_path: Path, rel_file_path: str) -> Set[Path]:
-    """Depth-1 resolution of local `#include "..."` headers for a C/C++ source file."""
-    src_abs = (repo_path / rel_file_path).resolve()
-    headers: Set[Path] = set()
-    if not src_abs.is_file():
-        return headers
-    try:
-        text = src_abs.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return headers
+def _normalize_repo_rel_path(rel_path: str) -> Optional[str]:
+    """Normalize a repository-relative POSIX path and reject parent traversal."""
+    norm = posixpath.normpath(rel_path.replace("\\", "/")).lstrip("/")
+    if not norm or norm == "." or norm == ".." or norm.startswith("../"):
+        return None
+    return norm
 
-    for match in LOCAL_INCLUDE_RE.finditer(text):
-        inc_rel = match.group(1)
-        candidates = [
-            (src_abs.parent / inc_rel).resolve(),
-            (repo_path / inc_rel).resolve(),
-            (repo_path / "include" / inc_rel).resolve(),
-            (repo_path / "src" / inc_rel).resolve(),
+
+def _git_read_file_bytes(repo_path: Path, ref: str, rel_path: str) -> Optional[bytes]:
+    """Read raw file bytes from a specific Git ref without modifying the working tree."""
+    norm = _normalize_repo_rel_path(rel_path)
+    if norm is None:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "show", f"{ref}:{norm}"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _read_repo_file_bytes(
+    repo_root: Path,
+    rel_path: str,
+    head_sha: Optional[str] = None,
+    use_git: bool = False,
+) -> Optional[bytes]:
+    """Read a file from `head_sha` in Git when available, else from the working tree."""
+    norm = _normalize_repo_rel_path(rel_path)
+    if norm is None:
+        return None
+
+    if use_git and head_sha:
+        return _git_read_file_bytes(repo_root, head_sha, norm)
+
+    abs_file = (repo_root / norm).resolve()
+    try:
+        abs_file.relative_to(repo_root)
+    except ValueError:
+        return None
+    if not abs_file.is_file():
+        return None
+    try:
+        return abs_file.read_bytes()
+    except OSError:
+        return None
+
+
+def _discover_local_headers(
+    repo_root: Path,
+    rel_file_path: str,
+    source_text: str,
+    head_sha: Optional[str] = None,
+    use_git: bool = False,
+) -> List[Tuple[str, bytes]]:
+    """Depth-1 resolution of local `#include "..."` headers for a C/C++ source file."""
+    headers: List[Tuple[str, bytes]] = []
+    seen: Set[str] = set()
+    parent_dir = posixpath.dirname(rel_file_path.replace("\\", "/"))
+
+    for match in LOCAL_INCLUDE_RE.finditer(source_text):
+        inc_rel = match.group(1).replace("\\", "/")
+        raw_candidates = [
+            posixpath.join(parent_dir, inc_rel) if parent_dir else inc_rel,
+            inc_rel,
+            posixpath.join("include", inc_rel),
+            posixpath.join("src", inc_rel),
         ]
-        for cand in candidates:
-            try:
-                cand.relative_to(repo_path.resolve())
-            except ValueError:
+        for raw_cand in raw_candidates:
+            cand_norm = _normalize_repo_rel_path(raw_cand)
+            if cand_norm is None or cand_norm in seen:
                 continue
-            if cand.is_file():
-                headers.add(cand)
+            content = _read_repo_file_bytes(
+                repo_root, cand_norm, head_sha=head_sha, use_git=use_git
+            )
+            if content is not None:
+                seen.add(cand_norm)
+                headers.append((cand_norm, content))
                 break
     return headers
 
@@ -74,47 +129,79 @@ def stage_modified_files(
     repo_path: Path,
     file_diffs: Dict[str, FileDiff],
     stage_dir: Path,
+    head_sha: Optional[str] = None,
 ) -> Dict[str, List[int]]:
-    """Copy modified C/C++ files and depth-1 local headers into `stage_dir`.
+    """Stage modified C/C++ files and depth-1 local headers into `stage_dir`.
+
+    When `head_sha` is provided and `repo_path` is a Git repository, file contents
+    are extracted directly from `head_sha` via `git show` so read-only mounts and
+    non-checked-out target branches are analyzed accurately.
 
     Returns the manifest mapping `{rel_path: sorted_modified_lines}`.
     """
     repo_root = repo_path.resolve()
+    use_git = bool(head_sha) and is_git_repository(repo_root)
+    if use_git:
+        logger.info("Staging modified C/C++ files from Git ref '%s'.", head_sha)
+    else:
+        logger.info("Staging modified C/C++ files from working tree '%s'.", repo_root)
+
     manifest: Dict[str, List[int]] = {}
-    staged_paths: Set[Path] = set()
+    staged_rel_paths: Set[str] = set()
 
     for rel_path, fd in file_diffs.items():
-        abs_file = (repo_root / rel_path).resolve()
-        if not abs_file.is_file():
-            logger.warning("Skipping missing modified file: %s", rel_path)
+        norm_rel = _normalize_repo_rel_path(rel_path)
+        if norm_rel is None:
+            logger.warning("Skipping invalid relative path: %s", rel_path)
             continue
-        dest = stage_dir / rel_path
+
+        content = _read_repo_file_bytes(
+            repo_root, norm_rel, head_sha=head_sha, use_git=use_git
+        )
+        if content is None:
+            logger.warning(
+                "Skipping missing modified file '%s' (ref=%s).",
+                rel_path,
+                head_sha if use_git else "working-tree",
+            )
+            continue
+
+        dest = stage_dir / norm_rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(abs_file, dest)
-        staged_paths.add(abs_file)
+        dest.write_bytes(content)
+        staged_rel_paths.add(norm_rel)
         manifest[rel_path] = sorted(fd.modified_lines)
 
         # Depth-1 local headers so Joern c2cpg resolves local types/macros
-        for hdr in _discover_local_headers(repo_root, rel_path):
-            if hdr not in staged_paths:
-                hdr_rel = hdr.relative_to(repo_root)
+        source_text = content.decode("utf-8", errors="replace")
+        for hdr_rel, hdr_bytes in _discover_local_headers(
+            repo_root, norm_rel, source_text, head_sha=head_sha, use_git=use_git
+        ):
+            if hdr_rel not in staged_rel_paths:
                 hdr_dest = stage_dir / hdr_rel
                 hdr_dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(hdr, hdr_dest)
-                staged_paths.add(hdr)
+                hdr_dest.write_bytes(hdr_bytes)
+                staged_rel_paths.add(hdr_rel)
 
     return manifest
 
 
-def _read_function_source(repo_path: Path, file_path: str, start_line: int, end_line: int) -> str:
-    """Read numbered source lines [start_line, end_line] from the repository."""
-    abs_path = (repo_path / file_path).resolve()
-    if not abs_path.is_file():
+def _read_function_source(
+    repo_path: Path,
+    file_path: str,
+    start_line: int,
+    end_line: int,
+    head_sha: Optional[str] = None,
+) -> str:
+    """Read numbered source lines [start_line, end_line] from `head_sha` or disk."""
+    repo_root = repo_path.resolve()
+    use_git = bool(head_sha) and is_git_repository(repo_root)
+    content = _read_repo_file_bytes(
+        repo_root, file_path, head_sha=head_sha, use_git=use_git
+    )
+    if content is None:
         return ""
-    try:
-        lines = abs_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
+    lines = content.decode("utf-8", errors="replace").splitlines()
     s_idx = max(0, start_line - 1)
     e_idx = min(len(lines), max(end_line, start_line))
     return "\n".join(f"{i + 1:4d} | {lines[i]}" for i in range(s_idx, e_idx))
@@ -124,6 +211,7 @@ def load_exported_cpgs(
     cpg_dir: Path,
     repo_path: Path,
     file_diffs: Dict[str, FileDiff],
+    head_sha: Optional[str] = None,
 ) -> List[ExportedFunctionCPG]:
     """Load exported MegaVul-compatible function CPG JSON files from `cpg_dir`."""
     exported: List[ExportedFunctionCPG] = []
@@ -139,7 +227,9 @@ def load_exported_cpgs(
         fd = file_diffs.get(file_path)
         mod_lines = fd.modified_lines if fd else set()
         diff_snippet = fd.format_diff_for_range(start_line, end_line) if fd else ""
-        source_code = _read_function_source(repo_path, file_path, start_line, end_line)
+        source_code = _read_function_source(
+            repo_path, file_path, start_line, end_line, head_sha=head_sha
+        )
 
         exported.append(
             ExportedFunctionCPG(
@@ -167,9 +257,13 @@ def extract_pr_function_cpgs(
     file_diffs: Dict[str, FileDiff],
 ) -> List[ExportedFunctionCPG]:
     """Run Joern on staged PR files (or load pre-exported CPGs when `cpg_input_dir` is set)."""
+    head_ref = config.head_sha if config.diff_file is None else None
+
     if config.cpg_input_dir is not None:
         logger.info("Loading pre-exported CPG JSONs from %s", config.cpg_input_dir)
-        return load_exported_cpgs(config.cpg_input_dir, config.repo_path, file_diffs)
+        return load_exported_cpgs(
+            config.cpg_input_dir, config.repo_path, file_diffs, head_sha=head_ref
+        )
 
     if not file_diffs:
         return []
@@ -187,7 +281,9 @@ def extract_pr_function_cpgs(
         stage_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        manifest = stage_modified_files(config.repo_path, file_diffs, stage_dir)
+        manifest = stage_modified_files(
+            config.repo_path, file_diffs, stage_dir, head_sha=head_ref
+        )
         if not manifest:
             return []
 
@@ -249,4 +345,5 @@ def extract_pr_function_cpgs(
                 f"joern export script failed (rc={export_proc.returncode}):\nSTDOUT:\n{export_proc.stdout.strip()}\nSTDERR:\n{export_proc.stderr.strip()}"
             )
 
-        return load_exported_cpgs(out_dir, config.repo_path, file_diffs)
+        # Read source snippets directly from `stage_dir` so they match `head_ref`
+        return load_exported_cpgs(out_dir, stage_dir, file_diffs)
